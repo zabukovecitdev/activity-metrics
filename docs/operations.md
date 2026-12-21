@@ -12,23 +12,19 @@ Published ports on the host:
 | --- | --- |
 | `3000` | Grafana, default login `admin` / `admin` |
 | `8081` | Flink web UI |
-| `8123`, `9000` | ClickHouse HTTP and native |
-| `9094` | Kafka, for clients on the host |
+| `8123`, `9000` | ClickHouse HTTP and native protocol. The writer uses HTTP `8123`; Grafana's ClickHouse datasource uses native `9000`. |
+| `9094` | Kafka listener advertised as `localhost:9094` (`PLAINTEXT_HOST`). Containers on the Compose network use `kafka:9092`. |
 | `8000` | Collector `GET /metrics` |
 | `8001` | ClickHouse writer `GET /metrics`. The process listens on `8000`; Compose publishes it as `8001`. |
 | `9090` | Prometheus. Its targets are at http://localhost:9090/targets. |
 
 The agent's port `8080` and Flink's Prometheus reporter port `9249` are not published. `make agent` runs an agent on the host instead.
 
-| Published port | Service |
-| --- | --- |
-| `9094` | Kafka listener advertised as `localhost:9094` (`PLAINTEXT_HOST`). Containers on the Compose network use `kafka:9092`. |
-| `8123`, `9000` | ClickHouse HTTP and native protocol. |
-| `8081` | Flink Web UI. |
-
 The `agent` Compose service is in the `dev` profile, so `make up` doesn't start it; `docker compose --profile dev up -d` does. It does not publish port `8080`. The collector scrapes the agents in `collector.toml`, mounted read-only at `/app/collector.toml` and read once at startup; after editing it, `docker compose restart collector`. The default entry, `http://host.docker.internal:8080`, is an agent run on the host with `make agent`. Docker Desktop resolves `host.docker.internal` by itself; on Docker Engine the collector's `extra_hosts: host.docker.internal:host-gateway` does it. The Compose agent is on the same network as the collector, so add `http://agent:8080` to scrape it instead.
 
 To run the collector outside Docker (`make collector`), stop the Compose one first, or both scrape every agent and each sample is stored twice under different `metric_id`s. `host.docker.internal` doesn't resolve on the host, so list `http://localhost:8080` while you do.
+
+`make clickhouse-writer` and `make anomaly-detector` talk to Kafka on `localhost:9094` and, for the writer, ClickHouse on `localhost:8123`. Stop the matching Compose service first. A host writer joins the same three groups as the Compose writer. Each of those topics has one partition, so for each topic only one of the two processes receives the records. A host detector joins group `anomaly-detector` with the jobmanager, and with one partition on `raw_metrics` only one of them scores the series. The host writer also binds `METRICS_PORT` 8000, which the Compose collector already publishes.
 
 Process commands from the `Makefile`:
 
@@ -41,7 +37,7 @@ Process commands from the `Makefile`:
 | `mutate` | `uv run mutmut run` | dev dependency; see [Mutation testing](#mutation-testing) |
 | `anomaly-detector` | `flink/.venv/bin/python -m activity_metrics.anomaly_detector.main` | Passes `KAFKA_CONNECTOR_JAR` as an absolute path |
 
-`anomaly-detector` creates `flink/.venv` with Python 3.10, the version in the Flink image, installs `docker/flink/requirements.txt`, downloads `flink-sql-connector-kafka-3.2.0-1.19.jar` into `flink/lib/`, and exports that absolute path as `KAFKA_CONNECTOR_JAR`.
+`anomaly-detector` creates `flink/.venv` with Python 3.10, the version in the Flink image, installs `docker/flink/requirements.txt`, downloads `flink-sql-connector-kafka-3.2.0-1.19.jar` into `flink/lib/`, and exports that absolute path as `KAFKA_CONNECTOR_JAR`. The host therefore needs `python3.10` on `PATH`, `curl` for the jar, and a JVM, because PyFlink starts a local Flink process. Compose does not need those: the Flink image already has Python 3.10, the jar, and Java.
 
 ## Environment
 
@@ -153,6 +149,13 @@ The writers do not depend on the Flink job: `metrics` and `machines` fill even w
 
 A second `clickhouse-writer` process shares each of these groups, so Kafka splits every topic's partitions between the two; more processes than partitions leave some idle. The groups replaced the single group `clickhouse-writer`. A new group starts at `earliest` unless it still has committed offsets, so on a first run it can rewrite what Kafka still holds; `ReplacingMergeTree` collapses those rows.
 
+Compose does not create Kafka topics. The broker creates a topic on first use, with Kafka's default of one partition. The collector's first successful publish creates `raw_metrics` and `machines`. The Flink sink creates `evaluations`. The first invalid agent body creates `raw_metrics_dlq` or `machines_dlq`. Nothing in the stack consumes those dead-letter topics, and `make up` recreates Kafka, so they disappear with the rest of the broker state. Read one while it still exists:
+
+```bash
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic raw_metrics_dlq --from-beginning
+```
+
 `jobmanager` sets `restart-strategy.type: exponential-delay`. Without a restart strategy the job stops for good on the first error, including starting before the collector has created `raw_metrics`.
 
 Task slots on the taskmanager: 2, matching the job parallelism.
@@ -208,11 +211,11 @@ Both Flink processes load `PrometheusReporterFactory` on port `9249`. `AnomalyDe
 - **Throughput**: records published to Kafka, evaluations emitted, and rows written, per second.
 - **Latency and saturation**: Flink source lag (`pendingRecords`, records not fetched yet), backpressure (milliseconds per second blocked), the last checkpoint duration, detector time per call, and the writer's p50 and p95 write time.
 
-Evaluations per second stay below the collector's publish rate by design: an agent publishes four samples per round, two of those names are scored, and each scored sample gives two evaluations only once the window holds 20 values (one, from `ewma`, from 11 values).
+An agent publishes four samples per round. Two of those names are scored. Each scored sample gives one `ewma` evaluation once the window holds 11 values, and a second evaluation from `mad` once it holds 20. After that warm-up, one agent produces four evaluations per round, the same count as the four samples on `raw_metrics`. The Throughput panel's Kafka publish rate also includes `machines`, which moves only when machine info is refreshed.
 
 ## Grafana
 
-Grafana is `grafana/grafana:13.2.3` on http://localhost:3000. A fresh `grafana_data` volume accepts the default `admin` / `admin`.
+Grafana is `grafana/grafana:13.2.3` on http://localhost:3000. A fresh `grafana_data` volume accepts the default `admin` / `admin`. Compose sets `GF_PLUGINS_PREINSTALL_SYNC: grafana-clickhouse-datasource` so the plugin is present before the provisioned datasource starts. That datasource (`docker/grafana/provisioning/datasources/clickhouse.yml`, uid `clickhouse`) talks native protocol to `clickhouse:9000`. The Prometheus datasource is uid `prometheus` at `http://prometheus:9090`.
 
 Dashboards are provisioned from files: `docker/grafana/provisioning/dashboards/dashboards.yml` names the provider `activity-metrics` with `allowUiUpdates: true`, and Compose mounts `docker/grafana/dashboards` read-only. A save in the UI goes to the `grafana_data` volume and never changes the JSON. To change a dashboard for good, edit its JSON in git and run `docker compose restart grafana`.
 
@@ -246,7 +249,7 @@ CI runs the same check on every pull request and every push to `master`, in `.gi
 
 **`Skipping malformed record` in a writer log.** The record is not valid JSON or lacks a required field. A metric or evaluation also needs a valid `metric_id`, an evaluation a non-empty `machine_id`, `metric_name`, and `algorithm`, and a machine a non-empty `machine_id`, a `last_boot` with a UTC offset, and a `last_seen_at`. A machine record from before migration `000002`, with `observed_at` and no `last_seen_at`, is this case. Records published before `metric_id` existed have none; they are skipped, not retried.
 
-**`evaluations` stays empty.** Confirm the Flink job runs and that `evaluations` receives records (`kafka-console-consumer.sh --topic evaluations`). A detector emits nothing until that series' window holds `min_points` values: 11 for `ewma` and 20 for `mad`. At the default 1-second gap that is about 11 and 20 seconds; at a steady 10-second cadence, about 2 and 3.5 minutes; a 5-minute NAB series needs about 100 minutes before `mad` emits. Only `system.cpu.utilization`, `system.memory.usage`, and names that start with `nab.` are scored. A `docker compose restart jobmanager` starts empty and rereads `raw_metrics` from `earliest`, so the warm-up runs again.
+**`evaluations` stays empty.** Confirm the Flink job runs and that `evaluations` receives records (`docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic evaluations --from-beginning`). A detector emits nothing until that series' window holds `min_points` values: 11 for `ewma` and 20 for `mad`. At the default 1-second gap that is about 11 and 20 seconds; at a steady 10-second cadence, about 2 and 3.5 minutes; a 5-minute NAB series needs about 100 minutes before `mad` emits. Only `system.cpu.utilization`, `system.memory.usage`, and names that start with `nab.` are scored. A `docker compose restart jobmanager` starts empty and rereads `raw_metrics` from `earliest`, so the warm-up runs again.
 
 **A writer flush holds more rows than `WRITER_BATCH_SIZE`.** Each poll asks for at most `WRITER_BATCH_SIZE` records, the parsed rows are added to the waiting ones, and the size check runs after that. So one flush can hold up to `2 * WRITER_BATCH_SIZE - 1` rows. A timeout flush can be smaller. A poll that parses to nothing neither inserts nor commits, so after a restart the same malformed records are logged again until a later flush commits past them.
 
@@ -255,6 +258,10 @@ CI runs the same check on every pull request and every push to `master`, in `.gi
 **Pipeline performance shows DOWN, or is empty.** The State row reads Prometheus scrapes, not container status. Check http://localhost:8000/metrics, http://localhost:8001/metrics and http://localhost:9090/targets. Right after `make up`, Prometheus may be up before Flink. A process started with `make` on the host is not scraped.
 
 **`make collector` or `make clickhouse-writer` exits because port 8000 is in use.** Both bind `METRICS_PORT` (8000). The Compose collector already holds host port 8000. Stop the other process, or run both in Compose.
+
+**`make anomaly-detector` fails before the job starts.** Make runs `python3.10 -m venv flink/.venv`. A missing `python3.10` stops that step. The jar download needs `curl` and network access to Maven Central. PyFlink then needs a JVM on `PATH`. Stop the Compose `jobmanager` first, or the host job shares group `anomaly-detector` with it.
+
+**Invalid agent bodies are not in ClickHouse.** A body that fails validation is published to `raw_metrics_dlq` or `machines_dlq`, keyed by the agent URL. No writer loads those topics. Read them with the `kafka-console-consumer.sh` command in [Flink job](#flink-job).
 
 **A flat `nab.` series flags every rise, with the upper band on the baseline.** Floorless EWMA (`EWMA(min_deviation=0.0)`) treats a scale of 0 as "any rise is an anomaly" and sets `upper` equal to `baseline`. On the Metrics explorer the dashed upper line sits on the average and the point is marked. A flat continuation and a drop are not anomalies. This used to raise `ZeroDivisionError` and restart the job. CPU and memory keep a positive floor, so a tiny step there stays inside the band.
 

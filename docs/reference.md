@@ -289,8 +289,18 @@ Panels:
 - **Ingestion into ClickHouse**: the rows and parts in the tables (a part count in the thousands means the partition key is too fine), *Metric rows ingested /s*, and *Ingest delay (live data only)*. Both read `inserted_at`, the insert time ClickHouse fills with `now64(3)`. The delay leaves out rows older than one hour at the insert, because a replay shifts the timestamps. It is not the end-to-end time of a replay.
 - **Machine**: hardware from `machines`, with *Last boot* and *Last seen* (`last_seen_at`), then a table of the last 200 anomalies with their values. Uptime is the `system.uptime` series.
 
-A replay moves each series to end now, and the series span about a month. Set the time range to 30 days to see all of it.
+The dashboard opens on the last 30 minutes. `metrics` and `evaluations` keep about a day of samples, up to about 48 hours because TTL drops whole daily parts. A `nab.` series with historical timestamps older than that TTL is dropped at the next merge. The repo has no command that rewrites those timestamps to end now.
 
 ## Tests
 
 Tests mirror the package directories (`tests/agent`, `tests/collector`, `tests/anomaly_detector`, `tests/clickhouse_writer`) and import `activity_metrics.*`. `make test` runs `uv run pytest`. `make check` also runs ruff, pyright and complexipy, as CI does (`.github/workflows/ci.yml`). `make smoke` checks a running stack end to end; CI runs it in `.github/workflows/smoke.yml`. `make mutate` mutation-tests the detectors; the configuration and the `also_copy` trap are in [operations](operations.md).
+
+## Experiments
+
+`experiments/ewma.ipynb` and `experiments/ewma_app.py` are standalone EWMA sketches on a fixed CPU series. They do not import `anomaly_detector.algorithms.ewma.EWMA`, so changing a slider or a notebook cell does not change the Flink job. The Streamlit app uses its own loop: it flags `value > average + max(multiplier × std, min_deviation)` after `WARMUP_READINGS` (10), then applies anomaly damping. The production detector scores `deviation ÷ scale`, needs 11 values, and also has a relative floor and the scale-of-0 path described above.
+
+`uv sync` installs the `experiments` group (`ipykernel`, `streamlit`, and the plotting packages). The app image leaves that group out.
+
+```bash
+uv run streamlit run experiments/ewma_app.py
+```
