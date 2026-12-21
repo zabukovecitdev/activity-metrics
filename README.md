@@ -66,6 +66,6 @@ choices behind the pipeline are in the [architecture decision records](docs/adr/
 
 - [docs/architecture.md](docs/architecture.md): the components, the data model and what is not done yet.
 - [docs/reference.md](docs/reference.md): the package layout, the HTTP API, the Kafka records, the detectors, the
-  ClickHouse tables, the dashboards and the tests.
+  ClickHouse tables, the dashboards, the tests and the EWMA experiments.
 - [docs/operations.md](docs/operations.md): environment variables, Compose, the Flink job, migrations, packaging and
   troubleshooting.
