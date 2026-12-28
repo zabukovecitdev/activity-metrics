@@ -74,7 +74,7 @@ Interactive docs: `GET /` redirects to `/docs`.
 
 | Name | Unit | When present |
 | --- | --- | --- |
-| `system.cpu.utilization` | `%` | Always. `psutil.cpu_percent(interval=0.1)`, so the handler blocks about 100 ms. |
+| `system.cpu.utilization` | `%` | Always. `psutil.cpu_percent(interval=0.1)`, so the handler blocks about 100 ms. The route is `async def` and the call runs on the event loop, so `/v1/health` and `/v1/machine` on that process wait with it. Uvicorn is one worker. |
 | `system.memory.usage` | `By` | Always. Bytes used. |
 | `system.memory.limit` | `By` | Always. Bytes total. |
 | `system.uptime` | `s` | Always. Seconds since `psutil.boot_time()`. |
@@ -96,7 +96,7 @@ It adds `/v1/metrics` and `/v1/machine` to each. The path of each entry is repla
 
 ## Collector contract
 
-Each round GETs every agent's `/v1/metrics`, then sleeps `COLLECTOR_SCRAPE_INTERVAL_SECONDS` (default 1) before the next round. Compose does not set it. The sleep is a gap after the round, so the cadence is slower than the setting by however long the scrapes took. Connect timeout and read timeout are 2 seconds. The HTTP client allows 200 connections.
+Each round scrapes every endpoint concurrently (`asyncio.gather` in `Collector.collect`), then sleeps `COLLECTOR_SCRAPE_INTERVAL_SECONDS` (default 1) before the next round. Compose does not set it. For each endpoint the round refreshes `/v1/machine`, when that refresh is due, and then GETs `/v1/metrics`. The round lasts until the slowest endpoint returns, so the cadence is the setting plus that wait. A slow `/v1/machine` delays that agent's samples and the end of the round. Connect timeout and read timeout are 2 seconds. The HTTP client allows 200 connections.
 
 A non-2xx response or a transport error is logged and skipped. One bad agent does not cancel the other scrapes in that round.
 
@@ -137,10 +137,10 @@ On the first scrape of an endpoint, and then every 300 seconds (`COLLECTOR_MACHI
 
 `anomaly_detector/main.py` is the PyFlink job `Anomaly Detection`.
 
-- Source topic: `KAFKA_RAW_METRICS_TOPIC` (default `raw_metrics`), consumer group `anomaly-detector`, starting offset `earliest`.
+- Source topic: `KAFKA_RAW_METRICS_TOPIC` (default `raw_metrics`), consumer group `anomaly-detector`, starting offset `earliest`. A completed checkpoint commits those offsets to the group for monitoring. With no checkpoint to restore, a job starts from `earliest` and reads every partition, including a second job that reuses the group. The writer's groups split partitions; that difference is in [operations](operations.md).
 - Sink topic: `KAFKA_EVALUATIONS_TOPIC` (default `evaluations`). Every scored sample produces one evaluation per detector, anomalous or not, so the baseline and bands can be drawn next to the raw series.
-- Event time is `timestamp * 1000` milliseconds. Out-of-orderness bound is 5 seconds. Kafka record timestamps are not used.
-- Parallelism is 2. The stream is keyed by `(machine_id, name)` so each series keeps its own state. A single-partition source leaves one Kafka source subtask idle; the split applies after `key_by`.
+- Event time is `timestamp * 1000` milliseconds. Out-of-orderness bound is 5 seconds. Kafka record timestamps are not used. `AnomalyDetectionFunction.process_element` leaves `ctx` unread: it appends the value and scores it on arrival, including a sample whose timestamp is older than a value already in the window. The evaluation keeps the sample's timestamp, so the point is drawn at the old time from a window that already holds later arrivals.
+- Parallelism is 2. The stream is keyed by `(machine_id, name)` so each series keeps its own state. A single-partition source leaves one Kafka source subtask idle; the split applies after `key_by`. The watermark strategy has no idleness timeout. Flink 1.19's Kafka source leaves a subtask with no partition active, and that subtask holds the watermark back. Scoring follows arrival order, so the held watermark leaves the evaluations unchanged.
 - State is the last 360 values for that key (`WINDOW_POINTS` in `anomaly_detector/flink/processors/anomaly_detection_function.py`). The list state `recent_values` holds plain doubles. Each record appends its value, and the oldest value drops once 360 are kept. Event time still drives the 5-second watermark. The list keeps a value until newer ones push it out, including across a gap. The value just appended is the one scored, in arrival order. 360 values is one hour at a steady 10-second cadence. The collector's default gap is 1 second, so a live series holds a little over six minutes. A 5-minute series holds 30 hours in the same 360 slots. An hour of that data is 12 values, fewer than `mad` needs, which is why the window is a count.
 
 Scoring rules (`MetricEvaluator` in `anomaly_detector/services/metric_evaluator.py`, called from `AnomalyDetectionFunction.process_element` in `anomaly_detector/flink/processors/`):

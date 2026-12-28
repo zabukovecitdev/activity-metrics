@@ -39,7 +39,7 @@ Process commands from the `Makefile`:
 | `clickhouse-writer` | `uv run clickhouse-writer` | `activity_metrics.clickhouse_writer.main:cli` |
 | `test` | `uv run pytest` | |
 | `mutate` | `uv run mutmut run` | dev dependency; see [Mutation testing](#mutation-testing) |
-| `anomaly-detector` | `flink/.venv/bin/python -m activity_metrics.anomaly_detector.main` | Passes `KAFKA_CONNECTOR_JAR` as an absolute path |
+| `anomaly-detector` | `PYTHONPATH=src flink/.venv/bin/python -m activity_metrics.anomaly_detector.main` | Passes `KAFKA_CONNECTOR_JAR` as an absolute path |
 
 `anomaly-detector` creates `flink/.venv` with Python 3.10, the version in the Flink image, installs `docker/flink/requirements.txt`, downloads `flink-sql-connector-kafka-3.2.0-1.19.jar` into `flink/lib/`, and exports that absolute path as `KAFKA_CONNECTOR_JAR`.
 
@@ -80,7 +80,7 @@ An empty `KAFKA_CONNECTOR_JAR` skips `pipeline.jars`. The Flink image already ha
 
 `docker/flink/Dockerfile` fetches the same jar (`3.2.0-1.19` on Flink `1.19.1`) and runs `chmod 644` on it. `ADD` from a URL otherwise leaves the file mode `600`, owned by root, and the `flink` user (uid 9999) cannot read it. The job then fails at submission with the connector classes unresolved.
 
-The image installs the packages in `docker/flink/requirements.txt`: PyFlink `apache-flink==1.19.1`, matching the base image, and `pydantic-settings`, `pydantic` and `pydantic-core` at their versions in `uv.lock`. `make anomaly-detector` installs the same file into `flink/.venv`. The job calls `env.set_python_executable(sys.executable)` so keyed Python operators use that interpreter. A worker started as plain `python` on `PATH` dies with `ModuleNotFoundError: pyflink`.
+The image installs the packages in `docker/flink/requirements.txt`: PyFlink `apache-flink==1.19.1`, matching the base image, and `pydantic-settings`, `pydantic` and `pydantic-core` at their versions in `uv.lock`. `make anomaly-detector` installs that file into `flink/.venv`. The file has PyFlink and pydantic, so the Make target exports `PYTHONPATH=src` and the command in the table includes it. Without that path the interpreter raises `ModuleNotFoundError: activity_metrics`. The jobmanager ships the tree with `-pyfs /opt/flink/src`. The job calls `env.set_python_executable(sys.executable)` so keyed Python operators use that interpreter. A worker started as plain `python` on `PATH` dies with `ModuleNotFoundError: pyflink`.
 
 ### ClickHouse writer
 
@@ -140,7 +140,7 @@ The cluster exists for this one job. There is nothing to submit or cancel:
 
 The taskmanager still runs as its own service and registers with the jobmanager at `jobmanager:6123`.
 
-Every reader has its own consumer group. They all start at `earliest`, and each must see every record on its topic; two readers sharing a group would split the partitions between them.
+The writer groups and the detector group behave differently. Two `clickhouse-writer` processes share each writer group below, and kafka-python splits that topic's partitions between them. A new writer group starts at `earliest` unless it still has committed offsets. `KafkaMetricsSource` assigns partitions inside its own job. With no checkpoint to restore it starts from `earliest`, and a second job that reuses group `anomaly-detector` does the same and reads every partition. Completed checkpoints commit offsets to that group for monitoring. While two jobs commit, the group's committed offset belongs to whichever job checkpointed last. A task failure restores the job's own checkpoint.
 
 | Process | Group id | Topic it reads |
 | --- | --- | --- |
@@ -238,7 +238,9 @@ CI runs the same check on every pull request and every push to `master`, in `.gi
 
 **Scrape errors each round.** The collector logs `Failed to fetch metrics from ...` for transport and HTTP errors, and `Invalid metrics from ...` for a 200 body that fails `MetricsResponse` validation. The gap before the next round is `COLLECTOR_SCRAPE_INTERVAL_SECONDS` (default 1). An entry in `collector.toml` with a path, like `http://host:8080/v1/metrics`, still scrapes `/v1/metrics` at the root: list the base URL only.
 
-**Kafka send failures.** When `KafkaRecordsProducer.publish` raises `KafkaError`, the collector logs `Failed to publish metrics from ... to Kafka` and the scrape loop continues. Check `KAFKA_CONNECTION_STRING`: `localhost:9094` from the host, `kafka:9092` from Compose services.
+**Kafka send failures.** When `KafkaRecordsProducer.publish` raises `KafkaError`, the collector logs `Failed to publish metrics from ... to Kafka` and the scrape loop continues. Check `KAFKA_CONNECTION_STRING`: `localhost:9094` from the host, `kafka:9092` from Compose services. The collector's `depends_on` waits until the Kafka container has started, not until its healthcheck passes. Publishes in that window fail and those samples are dropped. The next round collects new ones. The jobmanager waits for Kafka to be healthy.
+
+**`/v1/health` stalls while an agent is scraped.** `/v1/metrics` and `/v1/machine` are `async def` handlers, and `MetricsService.collect_metrics` calls `psutil.cpu_percent(interval=0.1)` on the event loop. `agent/main.py` starts uvicorn with the default of one worker, so another request on that process waits until the call returns. Two scrapes of one agent run one after the other. See [ADR 0002](adr/0002-pull-based-collection.md).
 
 **`metrics` stays empty while raw samples are flowing.** The writer reads `raw_metrics` directly. Check the writer logs and that its group is `clickhouse-metrics-writer`, not a group another process also uses.
 
