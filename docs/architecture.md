@@ -44,7 +44,7 @@ Two algorithms score CPU, memory usage, and any series whose name starts with `n
 - **MAD**: how far the value is from the median of the last 360 values, in units of the typical spread. Flags both directions. Needs 20 samples.
 - **EWMA**: how far the value rises above a moving average of those same values. Flags only rises. Needs 11 samples. With both floors at 0 and a flat history, any rise is flagged and the upper band sits on the average. The detector does not divide by a scale of 0.
 
-The 360 values are the samples the job has seen. A pause leaves them in place until newer samples push them out. They cover a little over six minutes at the collector's default 1-second gap, one hour at a steady 10-second cadence, and 30 hours of 5-minute data. An hour of 5-minute data is 12 values, which is why MAD used to score none of a NAB replay.
+The 360 values are the samples the job has seen, in arrival order. A pause leaves them in place until later arrivals push them out. A sample that arrives after one with a later timestamp is appended after it and scored against that later value. The 5-second bound sets the watermark, and the sample stays in the window. The window covers a little over six minutes at the collector's default 1-second gap, one hour at a steady 10-second cadence, and 30 hours of 5-minute data. An hour of 5-minute data is 12 values, which is why MAD used to score none of a NAB replay.
 
 On its own, each algorithm flags tiny steps in a series that barely moves, so CPU and memory have a minimum deviation (`MetricEvaluator.DETECTORS` in `anomaly_detector/services/metric_evaluator.py`):
 
